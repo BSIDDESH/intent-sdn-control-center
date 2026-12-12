@@ -59,10 +59,22 @@ LINKS = build_links()
 
 # (switch dpid, port number) -> name of the link that port belongs to, like 's1-s5'
 PORT_TO_LINK = {}
+LINK_ENDPOINTS = {}
 for _l in LINKS:
-    PORT_TO_LINK[(int(_l["b"][1:]), _l["b_port"])] = "%s-%s" % (_l["a"], _l["b"])
+    _name = "%s-%s" % (_l["a"], _l["b"])
+    _endpoints = []
+
     if _l["a"].startswith("s"):
-        PORT_TO_LINK[(int(_l["a"][1:]), _l["a_port"])] = "%s-%s" % (_l["a"], _l["b"])
+        _endpoint = (int(_l["a"][1:]), _l["a_port"])
+        PORT_TO_LINK[_endpoint] = _name
+        _endpoints.append(_endpoint)
+
+    if _l["b"].startswith("s"):
+        _endpoint = (int(_l["b"][1:]), _l["b_port"])
+        PORT_TO_LINK[_endpoint] = _name
+        _endpoints.append(_endpoint)
+
+    LINK_ENDPOINTS[_name] = tuple(_endpoints)
 
 
 class PathController(app_manager.OSKenApp):
@@ -72,8 +84,12 @@ class PathController(app_manager.OSKenApp):
         super().__init__(*args, **kwargs)
         self.dps = {}        # dpid -> datapath object of each connected switch
         self.paths = {}      # (src, dst) -> core switch currently used (1 or 2)
+        self.resilience_paths = {}  # approved resilience paths and their failover state
         self.blocks = set()  # (src, dst) pairs whose traffic is dropped
         self.link_events = []     # link up / down events reported by the switches
+        self.down_links = set()  # links currently reported as down
+        self.known_links = set()  # links with established physical state
+        self.port_down = {}       # (switch dpid, port) -> latest reported down state
         self.counters = {}   # (dpid, port) -> last byte counters {"t","tx","rx"}
         self.rates = {}      # (dpid, port) -> {"tx_mbps","rx_mbps"} measured between two polls
         hub.spawn(self.poll_loop)
@@ -87,6 +103,9 @@ class PathController(app_manager.OSKenApp):
         dp = ev.msg.datapath
         self.dps[dp.id] = dp
         self.logger.info("Switch connected: dpid=%s (%d/6)", dp.id, len(self.dps))
+
+        # Discover the current state of this switch's ports.
+        dp.send_msg(dp.ofproto_parser.OFPPortDescStatsRequest(dp, 0))
         # default routes: every destination reachable through the fast core s1
         for src in range(1, 9):
             for dst in range(1, 9):
@@ -104,20 +123,82 @@ class PathController(app_manager.OSKenApp):
                 self.add_drop(dp, mac(a), mac(b))
 
     # ---- link up / down events ----------------------------------------------
-    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
-    def port_status(self, ev):
-        """A switch tells us at once when one of its ports goes down or comes back up."""
-        msg = ev.msg
-        dp, desc, o = msg.datapath, msg.desc, msg.datapath.ofproto
-        link = PORT_TO_LINK.get((dp.id, desc.port_no))
-        if link is None or msg.reason != o.OFPPR_MODIFY:
+    def record_port_state(self, dp, desc):
+        """Record one switch port and update its physical link state."""
+        endpoint = (dp.id, desc.port_no)
+        link = PORT_TO_LINK.get(endpoint)
+
+        if link is None:
             return
-        down = bool(desc.state & o.OFPPS_LINK_DOWN) or bool(desc.config & o.OFPPC_PORT_DOWN)
-        event = {"time": time.time(), "kind": "link_down" if down else "link_up",
-                 "link": link, "switch": "s%d" % dp.id, "port": desc.port_no}
+
+        o = dp.ofproto
+        endpoint_down = (
+            bool(desc.state & o.OFPPS_LINK_DOWN)
+            or bool(desc.config & o.OFPPC_PORT_DOWN)
+        )
+        self.port_down[endpoint] = endpoint_down
+
+        endpoints = LINK_ENDPOINTS[link]
+
+        if any(self.port_down.get(ep) is True for ep in endpoints):
+            link_down = True
+            self.known_links.add(link)
+        elif all(ep in self.port_down for ep in endpoints):
+            link_down = False
+            self.known_links.add(link)
+        else:
+            self.known_links.discard(link)
+            return
+
+        was_down = link in self.down_links
+        if link_down == was_down:
+            return
+
+        if link_down:
+            self.down_links.add(link)
+        else:
+            self.down_links.discard(link)
+
+        event = {
+            "time": time.time(),
+            "kind": "link_down" if link_down else "link_up",
+            "link": link,
+            "switch": "s%d" % dp.id,
+            "port": desc.port_no
+        }
         self.link_events.append(event)
         del self.link_events[:-200]
-        self.logger.info("%s: %s (reported by s%d port %d)", event["kind"].upper(), link, dp.id, desc.port_no)
+
+        self.logger.info(
+            "%s: %s (reported by s%d port %d)",
+            event["kind"].upper(), link, dp.id, desc.port_no
+        )
+
+        if link_down:
+            self.handle_resilience_link_failure(link)
+
+    @set_ev_cls(ofp_event.EventOFPPortDescStatsReply, MAIN_DISPATCHER)
+    def port_desc_reply(self, ev):
+        """Initialize port state from the switch's port-description reply."""
+        dp = ev.msg.datapath
+
+        for desc in ev.msg.body:
+            self.record_port_state(dp, desc)
+
+        self.logger.info(
+            "Port discovery: s%d, %d ports received",
+            dp.id, len(ev.msg.body)
+        )
+
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def port_status(self, ev):
+        """Track physical link changes after initial discovery."""
+        msg = ev.msg
+
+        if msg.reason != msg.datapath.ofproto.OFPPR_MODIFY:
+            return
+
+        self.record_port_state(msg.datapath, msg.desc)
 
     # ---- traffic statistics -------------------------------------------------
     def poll_loop(self):
@@ -187,11 +268,203 @@ class PathController(app_manager.OSKenApp):
         match = p.OFPMatch(eth_src=src_mac, eth_dst=dst_mac)
         dp.send_msg(p.OFPFlowMod(datapath=dp, priority=BLOCK_PRIORITY, match=match, instructions=[]))
 
+    def path_availability(self, src, dst, core):
+        """Check switch connectivity and known physical-link failures in both directions."""
+        if core not in (1, 2) or not (1 <= src <= 8) or not (1 <= dst <= 8) or src == dst:
+            raise ValueError("need src and dst in 1..8 (different) and core 1 or 2")
+
+        required_switches = set()
+        required_links = set()
+
+        for a, b in ((src, dst), (dst, src)):
+            for dpid, port in hops(a, b, core):
+                required_switches.add(dpid)
+                link = PORT_TO_LINK.get((dpid, port))
+                if link is None:
+                    return {
+                        "available": False,
+                        "reason": "unknown link mapping for s%d port %d" % (dpid, port)
+                    }
+                required_links.add(link)
+
+        missing_switches = sorted(required_switches - set(self.dps))
+        if missing_switches:
+            return {
+                "available": False,
+                "reason": "switches not connected: %s" % missing_switches
+            }
+
+        failed_links = sorted(required_links & self.down_links)
+        if failed_links:
+            return {
+                "available": False,
+                "reason": "links down: %s" % failed_links
+            }
+
+        unknown_links = sorted(required_links - self.known_links)
+        if unknown_links:
+            return {
+                "available": False,
+                "reason": "link state unknown: %s" % unknown_links
+            }
+
+        return {
+            "available": True,
+            "checked_switches": sorted(required_switches),
+            "checked_links": sorted(required_links)
+        }
+
+    def handle_resilience_link_failure(self, failed_link):
+        """Fail over registered paths affected by a confirmed link failure."""
+        for key, record in list(self.resilience_paths.items()):
+            if record.get("status") != "active":
+                continue
+
+            src = record["src"]
+            dst = record["dst"]
+            active_core = record["active_core"]
+
+            active_links = set()
+            for a, b in ((src, dst), (dst, src)):
+                for dpid, port in hops(a, b, active_core):
+                    link = PORT_TO_LINK.get((dpid, port))
+                    if link is not None:
+                        active_links.add(link)
+
+            if failed_link not in active_links:
+                continue
+
+            # Do not automatically fail back or switch repeatedly.
+            if active_core != record["primary_core"]:
+                record["status"] = "degraded"
+                record["last_error"] = (
+                    "Active backup path failed: %s" % failed_link
+                )
+                self.logger.error(
+                    "Resilience degraded: h%d <-> h%d; backup link %s failed",
+                    src, dst, failed_link
+                )
+                continue
+
+            backup_core = record["backup_core"]
+            backup_status = self.path_availability(src, dst, backup_core)
+
+            if not backup_status["available"]:
+                record["status"] = "degraded"
+                record["last_error"] = (
+                    "Backup path unavailable: %s"
+                    % backup_status.get("reason", "unknown reason")
+                )
+                self.logger.error(
+                    "Failover unavailable for h%d <-> h%d: %s",
+                    src, dst, record["last_error"]
+                )
+                continue
+
+            try:
+                self.install_path(src, dst, backup_core)
+            except Exception as exc:
+                record["status"] = "degraded"
+                record["last_error"] = str(exc)
+                self.logger.exception(
+                    "Failover installation failed for h%d <-> h%d",
+                    src, dst
+                )
+                continue
+
+            record["active_core"] = backup_core
+            record["status"] = "active"
+            record["failover_count"] += 1
+            record["last_failover_link"] = failed_link
+            record["last_failover_time"] = time.time()
+            record.pop("last_error", None)
+
+            event = {
+                "time": time.time(),
+                "kind": "failover",
+                "src": src,
+                "dst": dst,
+                "from_core": active_core,
+                "to_core": backup_core,
+                "failed_link": failed_link,
+                "approval_id": record["approval_id"]
+            }
+            self.link_events.append(event)
+            del self.link_events[:-200]
+
+            self.logger.warning(
+                "AUTOMATIC FAILOVER: h%d <-> h%d, s%d -> s%d, failed link %s",
+                src, dst, active_core, backup_core, failed_link
+            )
+
+    def register_resilience_path(self, src, dst, primary_core, backup_core, approval_id):
+        """Register an explicitly approved primary/backup path pair."""
+        if not (1 <= src <= 8 and 1 <= dst <= 8) or src == dst:
+            raise ValueError("src and dst must be different hosts in 1..8")
+
+        if primary_core not in (1, 2) or backup_core not in (1, 2):
+            raise ValueError("cores must be 1 or 2")
+
+        if primary_core == backup_core:
+            raise ValueError("primary and backup cores must be different")
+
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            raise ValueError("approval_id is required")
+
+        key = tuple(sorted((src, dst)))
+
+        if key in self.resilience_paths:
+            raise ValueError("resilience path is already registered")
+
+        for a, b in ((src, dst), (dst, src)):
+            if self.paths.get((a, b)) != primary_core:
+                raise RuntimeError(
+                    "primary path must already be installed in both directions"
+                )
+
+        primary_status = self.path_availability(src, dst, primary_core)
+        if not primary_status["available"]:
+            raise RuntimeError(
+                "primary path unavailable: %s" % primary_status.get("reason")
+            )
+
+        backup_status = self.path_availability(src, dst, backup_core)
+        if not backup_status["available"]:
+            raise RuntimeError(
+                "backup path unavailable: %s" % backup_status.get("reason")
+            )
+
+        record = {
+            "src": src,
+            "dst": dst,
+            "primary_core": primary_core,
+            "backup_core": backup_core,
+            "active_core": primary_core,
+            "status": "active",
+            "approval_id": approval_id.strip(),
+            "failover_count": 0
+        }
+
+        self.resilience_paths[key] = record
+        self.logger.info(
+            "Resilience registered: h%d <-> h%d, primary=s%d, backup=s%d",
+            src, dst, primary_core, backup_core
+        )
+
+        return dict(record)
+
     # ---- what the REST API calls ---------------------------------------------
     def install_path(self, src, dst, core):
         """Send traffic h<src> -> h<dst> (and back) through core switch <core> (1 or 2)."""
         if core not in (1, 2) or not (1 <= src <= 8) or not (1 <= dst <= 8) or src == dst:
             raise ValueError("need src and dst in 1..8 (different) and core 1 or 2")
+
+        availability = self.path_availability(src, dst, core)
+        if not availability["available"]:
+            raise RuntimeError(
+                "path unavailable: %s" % availability.get("reason")
+            )
+
         needed = {d for a, b in ((src, dst), (dst, src)) for d, _ in hops(a, b, core)}
         missing = sorted(needed - set(self.dps))
         if missing:
@@ -240,6 +513,14 @@ class PathController(app_manager.OSKenApp):
             if method == "GET" and path == "/paths":
                 paths = ["h%d->h%d via s%d" % (a, b, c) for (a, b), c in sorted(self.paths.items())]
                 return self.reply(start_response, {"switches_connected": sorted(self.dps), "paths": paths})
+            if method == "GET" and path == "/path/availability":
+                from urllib.parse import parse_qs
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                src = int(query["src"][0])
+                dst = int(query["dst"][0])
+                core = int(query["core"][0])
+                result = self.path_availability(src, dst, core)
+                return self.reply(start_response, result)
             if method == "GET" and path == "/topology":
                 return self.reply(start_response, self.topology())
             if method == "GET" and path == "/stats":
@@ -247,6 +528,20 @@ class PathController(app_manager.OSKenApp):
                                                     "links": self.link_stats()})
             if method == "GET" and path == "/events":
                 return self.reply(start_response, {"now": time.time(), "events": self.link_events[-50:]})
+            if method == "GET" and path == "/links/status":
+                down_links = sorted(self.down_links)
+                known_links = sorted(self.known_links)
+                unknown_links = sorted(set(LINK_ENDPOINTS) - self.known_links - self.down_links)
+                return self.reply(start_response, {
+                    "time": time.time(),
+                    "total": len(LINK_ENDPOINTS),
+                    "known_count": len(known_links),
+                    "down_count": len(down_links),
+                    "unknown_count": len(unknown_links),
+                    "known_links": known_links,
+                    "down_links": down_links,
+                    "unknown_links": unknown_links
+                })
             if method == "GET" and path == "/blocks":
                 return self.reply(start_response, {"blocked": ["h%d->h%d" % (a, b) for a, b in sorted(self.blocks)]})
             if method == "POST" and path == "/block":
@@ -256,6 +551,21 @@ class PathController(app_manager.OSKenApp):
                     raise ValueError("action must be 'block' or 'unblock'")
                 result = self.set_block(int(data["src"]), int(data["dst"]), data["action"] == "block",
                                         bool(data.get("both", False)))
+                return self.reply(start_response, {"ok": True, "result": result})
+            if method == "GET" and path == "/resilience/status":
+                return self.reply(start_response, {
+                    "resilience_paths": list(self.resilience_paths.values())
+                })
+            if method == "POST" and path == "/resilience/register":
+                size = int(environ.get("CONTENT_LENGTH") or 0)
+                data = json.loads(environ["wsgi.input"].read(size))
+                result = self.register_resilience_path(
+                    int(data["src"]),
+                    int(data["dst"]),
+                    int(data["primary_core"]),
+                    int(data["backup_core"]),
+                    data["approval_id"]
+                )
                 return self.reply(start_response, {"ok": True, "result": result})
             if method == "POST" and path == "/install_path":
                 size = int(environ.get("CONTENT_LENGTH") or 0)
