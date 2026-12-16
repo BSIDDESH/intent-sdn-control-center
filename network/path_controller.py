@@ -176,6 +176,8 @@ class PathController(app_manager.OSKenApp):
 
         if link_down:
             self.handle_resilience_link_failure(link)
+        else:
+            self.handle_resilience_link_recovery(link)
 
     @set_ev_cls(ofp_event.EventOFPPortDescStatsReply, MAIN_DISPATCHER)
     def port_desc_reply(self, ev):
@@ -315,16 +317,56 @@ class PathController(app_manager.OSKenApp):
         }
 
     def handle_resilience_link_failure(self, failed_link):
-        """Fail over registered paths affected by a confirmed link failure."""
-        for key, record in list(self.resilience_paths.items()):
-            if record.get("status") != "active":
-                continue
+        """Handle failures affecting active paths or pending recovery proposals."""
 
+        for key, record in list(self.resilience_paths.items()):
+            status = record.get("status")
             src = record["src"]
             dst = record["dst"]
             active_core = record["active_core"]
 
+            # A new failure may invalidate an already proposed recovery.
+            if status == "recovery_pending":
+                candidate_core = record.get("candidate_core")
+                cores_to_check = {active_core}
+
+                if candidate_core in (1, 2):
+                    cores_to_check.add(candidate_core)
+
+                affected_links = set()
+
+                for core in cores_to_check:
+                    for a, b in ((src, dst), (dst, src)):
+                        for dpid, port in hops(a, b, core):
+                            link = PORT_TO_LINK.get((dpid, port))
+                            if link is not None:
+                                affected_links.add(link)
+
+                if failed_link in affected_links:
+                    record["status"] = "degraded"
+                    record["last_error"] = (
+                        "Link failed while recovery was pending: %s"
+                        % failed_link
+                    )
+
+                    record.pop("candidate_core", None)
+                    record.pop("recovery_requested_at", None)
+                    record.pop("recovery_reason", None)
+                    record.pop("recovery_trigger_link", None)
+
+                    self.logger.error(
+                        "Pending recovery cancelled for h%d <-> h%d; "
+                        "link %s failed",
+                        src, dst, failed_link
+                    )
+
+                continue
+
+            if status != "active":
+                continue
+
             active_links = set()
+
             for a, b in ((src, dst), (dst, src)):
                 for dpid, port in hops(a, b, active_core):
                     link = PORT_TO_LINK.get((dpid, port))
@@ -340,6 +382,7 @@ class PathController(app_manager.OSKenApp):
                 record["last_error"] = (
                     "Active backup path failed: %s" % failed_link
                 )
+
                 self.logger.error(
                     "Resilience degraded: h%d <-> h%d; backup link %s failed",
                     src, dst, failed_link
@@ -355,6 +398,7 @@ class PathController(app_manager.OSKenApp):
                     "Backup path unavailable: %s"
                     % backup_status.get("reason", "unknown reason")
                 )
+
                 self.logger.error(
                     "Failover unavailable for h%d <-> h%d: %s",
                     src, dst, record["last_error"]
@@ -366,6 +410,7 @@ class PathController(app_manager.OSKenApp):
             except Exception as exc:
                 record["status"] = "degraded"
                 record["last_error"] = str(exc)
+
                 self.logger.exception(
                     "Failover installation failed for h%d <-> h%d",
                     src, dst
@@ -389,6 +434,7 @@ class PathController(app_manager.OSKenApp):
                 "failed_link": failed_link,
                 "approval_id": record["approval_id"]
             }
+
             self.link_events.append(event)
             del self.link_events[:-200]
 
@@ -396,6 +442,146 @@ class PathController(app_manager.OSKenApp):
                 "AUTOMATIC FAILOVER: h%d <-> h%d, s%d -> s%d, failed link %s",
                 src, dst, active_core, backup_core, failed_link
             )
+
+    def handle_resilience_link_recovery(self, restored_link):
+        """Propose recovery after a link is restored; never switch without approval."""
+        for key, record in list(self.resilience_paths.items()):
+            if record.get("status") not in ("active", "degraded"):
+                continue
+
+            src = record["src"]
+            dst = record["dst"]
+            active_core = record["active_core"]
+
+            primary_core = record["primary_core"]
+            backup_core = record["backup_core"]
+
+            primary = self.path_availability(src, dst, primary_core)
+            backup = self.path_availability(src, dst, backup_core)
+            current = self.path_availability(src, dst, active_core)
+
+            candidate = None
+            reason = None
+
+            # Prefer the restored primary route after an automatic failover.
+            if active_core != primary_core and primary["available"]:
+                candidate = primary_core
+                reason = "Primary path is available again"
+
+            # If the active route itself recovered, approval can clear degraded state.
+            elif current["available"]:
+                if record.get("status") == "degraded":
+                    candidate = active_core
+                    reason = "Previously degraded active path is available again"
+
+            # If the active backup is still unavailable, propose it when restored.
+            elif backup["available"]:
+                candidate = backup_core
+                reason = "Backup path is available again"
+
+            if candidate is None:
+                continue
+
+            # Only create a proposal when the restored link belongs to
+            # the candidate route in at least one traffic direction.
+            candidate_links = set()
+            for a, b in ((src, dst), (dst, src)):
+                for dpid, port in hops(a, b, candidate):
+                    candidate_link = PORT_TO_LINK.get((dpid, port))
+                    if candidate_link is not None:
+                        candidate_links.add(candidate_link)
+
+            if restored_link not in candidate_links:
+                continue
+
+            record["status"] = "recovery_pending"
+            record.pop("last_error", None)
+            record["candidate_core"] = candidate
+            record["recovery_requested_at"] = time.time()
+            record["recovery_reason"] = reason
+            record["recovery_trigger_link"] = restored_link
+
+            event = {
+                "time": time.time(),
+                "kind": "recovery_pending",
+                "src": src,
+                "dst": dst,
+                "active_core": active_core,
+                "candidate_core": candidate,
+                "restored_link": restored_link,
+                "approval_id": record["approval_id"]
+            }
+            self.link_events.append(event)
+            del self.link_events[:-200]
+
+            self.logger.warning(
+                "RECOVERY PENDING: h%d <-> h%d, candidate core s%d; approval required",
+                src, dst, candidate
+            )
+
+    def approve_resilience_recovery(self, src, dst, approval_id):
+        """Install a proposed recovery route only after explicit approval."""
+        if not (1 <= src <= 8 and 1 <= dst <= 8) or src == dst:
+            raise ValueError("src and dst must be different hosts in 1..8")
+
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            raise ValueError("approval_id is required")
+
+        key = tuple(sorted((src, dst)))
+        record = self.resilience_paths.get(key)
+
+        if record is None:
+            raise ValueError("no registered resilience path for these hosts")
+
+        if record.get("status") != "recovery_pending":
+            raise ValueError("this resilience path has no pending recovery")
+
+        if approval_id.strip() != record["approval_id"]:
+            raise ValueError("approval_id does not match the registered path")
+
+        candidate = record.get("candidate_core")
+        if candidate not in (1, 2):
+            raise ValueError("pending recovery has no valid candidate core")
+
+        availability = self.path_availability(src, dst, candidate)
+        if not availability["available"]:
+            raise RuntimeError(
+                "recovery candidate is no longer available: %s"
+                % availability.get("reason", "unknown reason")
+            )
+
+        previous_core = record["active_core"]
+
+        # install_path validates availability again and installs both directions.
+        result = self.install_path(src, dst, candidate)
+
+        record["active_core"] = candidate
+        record["status"] = "active"
+        record.pop("candidate_core", None)
+        record.pop("recovery_requested_at", None)
+        record.pop("recovery_reason", None)
+        record.pop("recovery_trigger_link", None)
+        record.pop("last_error", None)
+        record["last_recovery_time"] = time.time()
+
+        event = {
+            "time": time.time(),
+            "kind": "recovery_approved",
+            "src": src,
+            "dst": dst,
+            "from_core": previous_core,
+            "to_core": candidate,
+            "approval_id": record["approval_id"]
+        }
+        self.link_events.append(event)
+        del self.link_events[:-200]
+
+        self.logger.warning(
+            "RECOVERY APPROVED: h%d <-> h%d, s%d -> s%d",
+            src, dst, previous_core, candidate
+        )
+
+        return {"ok": True, "result": result, "resilience": dict(record)}
 
     def register_resilience_path(self, src, dst, primary_core, backup_core, approval_id):
         """Register an explicitly approved primary/backup path pair."""
@@ -564,6 +750,15 @@ class PathController(app_manager.OSKenApp):
                     int(data["dst"]),
                     int(data["primary_core"]),
                     int(data["backup_core"]),
+                    data["approval_id"]
+                )
+                return self.reply(start_response, {"ok": True, "result": result})
+            if method == "POST" and path == "/resilience/approve-recovery":
+                size = int(environ.get("CONTENT_LENGTH") or 0)
+                data = json.loads(environ["wsgi.input"].read(size))
+                result = self.approve_resilience_recovery(
+                    int(data["src"]),
+                    int(data["dst"]),
                     data["approval_id"]
                 )
                 return self.reply(start_response, {"ok": True, "result": result})
